@@ -1,0 +1,11 @@
+LIBRARY user32.dll
+EXPORTS
+EnableWindow@8
+IsWindow@4
+GetActiveWindow@0
+SetForegroundWindow@4
+MsgWaitForMultipleObjects@20
+PeekMessageW@20
+TranslateMessage@4
+DispatchMessageW@4
+PostQuitMessage@4

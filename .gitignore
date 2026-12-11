@@ -1,0 +1,19 @@
+.DS_Store
+# SUCCESSOR itself and local Wine prefixes are never committed
+/app/
+/prefix*/
+/vendor/
+*.log
+# build output
+/launcher/build/
+/launcher/dist/
+/launcher/third_party/
+/helper/successor-usbd
+/helper/cfgtest
+/helper/lsdesc
+*.o
+*.a
+*.lib
+*.dll
+/wine-patches/wow64cpu/include/
+/wine-patches/wow64cpu/cpu.orig.c

@@ -1,0 +1,90 @@
+--- cpu.orig.c	2026-12-05 01:00:37
++++ cpu.c	2026-12-05 01:00:37
+@@ -53,7 +53,7 @@
+ 
+ static USHORT cs64_sel;
+ static USHORT ds64_sel;
+-static USHORT fs32_sel;
++UINT fs32_sel;
+ 
+ void **__wine_unix_call_dispatcher = NULL;
+ 
+@@ -216,10 +216,21 @@
+                    "movl 0xa8(%r13),%edx\n\t"   /* context->Edx */
+                    "movl 0xac(%r13),%ecx\n\t"   /* context->Ecx */
+                    "movl 0xc8(%r13),%eax\n\t"   /* context->SegSs */
+-                   "movq %rax,0x20(%rsp)\n\t"
++                   "testl $0xfffc,%eax\n\t"     /* PATCH: never return to 32-bit with a null SS */
++                   "jnz 1f\n\t"
++                   "lock incl bad_ss_count(%rip)\n\t"
++                   "movl ss32_sel(%rip),%eax\n\t"
++                   "movl %eax,0xc8(%r13)\n"
++                   "1:\tmovq %rax,0x20(%rsp)\n\t"
+                    "mov %ax,%ds\n\t"
+                    "mov %ax,%es\n\t"
+-                   "mov 0x90(%r13),%fs\n\t"     /* context->SegFs */
++                   "movl 0x90(%r13),%eax\n\t"   /* context->SegFs */
++                   "testl $0xfffc,%eax\n\t"     /* PATCH: ...nor a null FS */
++                   "jnz 2f\n\t"
++                   "lock incl bad_fs_count(%rip)\n\t"
++                   "movl fs32_sel(%rip),%eax\n\t"
++                   "movl %eax,0x90(%r13)\n"
++                   "2:\tmov %ax,%fs\n\t"
+                    "movl 0xc4(%r13),%eax\n\t"   /* context->Esp */
+                    "movq %rax,0x18(%rsp)\n\t"
+                    "movl 0xc0(%r13),%eax\n\t"   /* context->EFlags */
+@@ -334,6 +345,7 @@
+     RtlWow64GetThreadContext( GetCurrentThread(), &context_i386 );
+     cs32_sel = context_i386.SegCs;
+     ss32_sel = context_i386.SegSs;
++    ERR( "PATCH: selectors cs64 %#x ds64 %#x fs32 %#x cs32 %#x ss32 %#x\n", cs64_sel, ds64_sel, fs32_sel, cs32_sel, ss32_sel );
+ 
+     thunk->syscall_thunk.ljmp  = 0xff;
+     thunk->syscall_thunk.modrm = 0x2d;
+@@ -347,6 +359,22 @@
+     thunk->unix_thunk.addr  = PtrToUlong( unix_call_32to64 );
+     thunk->unix_thunk.cs    = cs64_sel;
+ 
++    /* PATCH: use push/push/retf instead of an indirect far jmp for the 32->64 switch */
++    {
++        BYTE *code;
++        int i;
++        for (i = 0; i < 2; i++)
++        {
++            ULONG target = PtrToUlong( i ? (void *)unix_call_32to64 : (void *)syscall_32to64 );
++            code = i ? (BYTE *)&thunk->unix_thunk : (BYTE *)&thunk->syscall_thunk;
++            code[0] = 0x68;                         /* push imm32 (cs64) */
++            *(ULONG *)(code + 1) = cs64_sel;
++            code[5] = 0x68;                         /* push imm32 (target) */
++            *(ULONG *)(code + 6) = target;
++            code[10] = 0xcb;                        /* retf */
++        }
++    }
++
+     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&thunk, &size, PAGE_EXECUTE_READ, &old_prot );
+     return STATUS_SUCCESS;
+ }
+@@ -396,8 +424,23 @@
+ /**********************************************************************
+  *           BTCpuSetContext  (wow64cpu.@)
+  */
++LONG bad_ss_count = 0, bad_fs_count = 0;
++static LONG reported_ss, reported_fs;
++
+ NTSTATUS WINAPI BTCpuSetContext( HANDLE thread, HANDLE process, void *unknown, I386_CONTEXT *ctx )
+ {
++    /* PATCH: diagnostics for null selectors coming in through SetContext */
++    if ((ctx->ContextFlags & CONTEXT_I386_CONTROL) == CONTEXT_I386_CONTROL && !(ctx->SegSs & ~3))
++        ERR( "PATCH: SetContext with null SS (flags %#x cs %#x ss %#x eip %#x esp %#x)\n",
++             (int)ctx->ContextFlags, (int)ctx->SegCs, (int)ctx->SegSs, (int)ctx->Eip, (int)ctx->Esp );
++    if ((ctx->ContextFlags & CONTEXT_I386_SEGMENTS) == CONTEXT_I386_SEGMENTS && !(ctx->SegFs & ~3))
++        ERR( "PATCH: SetContext with null FS (flags %#x fs %#x gs %#x ds %#x)\n",
++             (int)ctx->ContextFlags, (int)ctx->SegFs, (int)ctx->SegGs, (int)ctx->SegDs );
++    if (bad_ss_count != reported_ss || bad_fs_count != reported_fs)
++    {
++        reported_ss = bad_ss_count; reported_fs = bad_fs_count;
++        ERR( "PATCH: iretq path fixed null SS %d times, null FS %d times\n", (int)reported_ss, (int)reported_fs );
++    }
+     return RtlWow64SetThreadContext( thread, ctx );
+ }
+ 

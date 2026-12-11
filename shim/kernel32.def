@@ -1,0 +1,24 @@
+LIBRARY kernel32.dll
+EXPORTS
+CreateEventA@16
+SetEvent@4
+WaitForSingleObject@8
+CreateMutexA@12
+ReleaseMutex@4
+CloseHandle@4
+CreateFileA@28
+WriteFile@20
+GetModuleFileNameA@12
+OutputDebugStringA@4
+GetCurrentThreadId@0
+GetTickCount@0
+CreateThread@24
+Sleep@4
+GetProcessHeap@0
+HeapAlloc@12
+HeapFree@12
+GetModuleHandleA@4
+GetProcAddress@8
+VirtualProtect@16
+WideCharToMultiByte@32
+LoadLibraryA@4

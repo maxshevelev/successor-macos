@@ -1,0 +1,14 @@
+LIBRARY wdapi1400_32.dll
+EXPORTS
+OsEventClose   @13
+OsEventCreate  @14
+OsEventReset   @15
+OsEventSignal  @16
+OsEventWait    @17
+OsMutexClose   @18
+OsMutexCreate  @19
+OsMutexLock    @20
+OsMutexUnlock  @21
+WDU_Init      @127
+WDU_Transfer  @141
+WDU_Uninit     @146

@@ -1,0 +1,10 @@
+LIBRARY ws2_32.dll
+EXPORTS
+WSAStartup@8
+socket@12
+connect@12
+send@16
+recv@16
+closesocket@4
+setsockopt@20
+shutdown@8
