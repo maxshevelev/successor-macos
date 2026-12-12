@@ -5,8 +5,9 @@
 set -e
 HERE="${0:A:h}"; cd "$HERE"
 ROOT="${HERE:h:h}"
-L=${LLVM_BIN:-/opt/homebrew/opt/llvm@22/bin}
-LLD=${LLD_LINK:-/opt/homebrew/opt/lld@22/bin/lld-link}
+BREW=/opt/homebrew; [ -d $BREW/opt/llvm@22 ] || BREW=/usr/local   # Apple Silicon, Intel
+L=${LLVM_BIN:-$BREW/opt/llvm@22/bin}
+LLD=${LLD_LINK:-$BREW/opt/lld@22/bin/lld-link}
 INC=include
 # SHA-256 of the uncompressed tar: GitLab generates the archive on request, so the gzip bytes may change
 INC_TAR_SHA256=7db893967b85b255254bd0e60b83f4874ec1e149f3a239568ec32f1523ac3d42

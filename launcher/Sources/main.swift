@@ -80,6 +80,16 @@ func runAndWait(_ exe: URL, _ args: [String], env: [String: String]? = nil, cwd:
     return p.terminationStatus
 }
 
+/// false for local builds, which are only signed ad hoc
+let signedByDeveloper: Bool = {
+    var code: SecCode?, file: SecStaticCode?, info: CFDictionary?
+    guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+          SecCodeCopyStaticCode(code, [], &file) == errSecSuccess, let file,
+          SecCodeCopySigningInformation(file, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess
+    else { return false }
+    return (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] != nil
+}()
+
 func freshLog(_ name: String) -> URL {
     try? Paths.fm.createDirectory(at: Paths.logs, withIntermediateDirectories: true)
     let url = Paths.logs.appendingPathComponent(name)
@@ -312,8 +322,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setConnected(false)
         // Give the bundle the same icon in Finder (fails harmlessly if the app is read-only). Look at the bundle
         // itself, not at a saved flag: replacing the app with a new version loses the icon.
+        // Not for a release signed with a Developer ID: anything added to the bundle breaks its signature.
         let bundle = Bundle.main.bundlePath
-        if !Paths.fm.fileExists(atPath: bundle + "/Icon\r") {
+        if !signedByDeveloper, !Paths.fm.fileExists(atPath: bundle + "/Icon\r") {
             NSWorkspace.shared.setIcon(set.app, forFile: bundle, options: [])
         }
     }

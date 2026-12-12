@@ -51,5 +51,9 @@ cp "$ROOT/shim/wdapi1400_32.dll" "$ROOT/wine-patches/wow64cpu/wow64cpu.dll" "$AP
 cp "$ROOT"/fonts/SuccessorMono-*.ttf "$ROOT/fonts/OFL.txt" "$APP/Contents/Resources/payload/"
 # guard: SUCCESSOR is never distributed with the app, the user supplies it on first run
 [ -z "$(find "$APP" -iname 'successor*.exe')" ] || { echo "bundle contains SUCCESSOR, it must not"; exit 1; }
-codesign --force -s - "$APP/Contents/MacOS/successor-usbd" "$APP/Contents/MacOS/SuccessorLauncher"
+# SIGN_IDENTITY: a "Developer ID Application" certificate (set by release.sh); without it the signature is ad hoc
+if [ -n "$SIGN_IDENTITY" ]; then SIGN=(--options runtime --timestamp -s "$SIGN_IDENTITY"); else SIGN=(-s -); fi
+codesign --force "${SIGN[@]}" -i local.successor-launcher.usbd "$APP/Contents/MacOS/successor-usbd"
+codesign --force "${SIGN[@]}" "$APP"
+codesign --verify --deep --strict "$APP"
 echo "built $(pwd)/$APP ($(du -sh "$APP" | cut -f1))"

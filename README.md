@@ -49,6 +49,17 @@ The script downloads libusb and the Wine headers by itself and verifies their SH
 Output: `launcher/dist/SUCCESSOR.app` (a few MB; neither SUCCESSOR nor Wine is inside). You can move it to `/Applications`.
 The LLVM paths can be overridden with the `LLVM_BIN` and `LLD_LINK` environment variables.
 
+### Signed release
+
+`./launcher/release.sh` builds the app, signs it with a Developer ID, has Apple notarize it and makes
+`launcher/dist/SUCCESSOR-<version>.zip`. Once before that:
+
+1. Create a "Developer ID Application" certificate: Xcode → Settings → Accounts → Manage Certificates → +.
+2. Store the notarization login in the keychain (it asks for an app-specific password from account.apple.com):
+   `xcrun notarytool store-credentials successor-notary --apple-id <Apple ID> --team-id <team ID>`
+
+A signed app keeps its own icon in Finder, because changing it would break the signature; the Dock shows SUCCESSOR's.
+
 ## First run
 
 1. The launcher asks for the original SUCCESSOR: the distribution archive (`.rar`, also `.zip`/`.7z`), the folder
