@@ -1,6 +1,6 @@
 # SUCCESSOR for macOS
 
-Runs the original Windows `SUCCESSOR.exe` (SUCCESSOR programmer, USB `2A2D:2019`) on macOS,
+Runs the original Windows `SUCCESSOR.exe` (SUCCESSOR programmer from Sergey Vertyanov, USB `2A2D:2019`) on macOS,
 on both Apple Silicon and Intel, macOS 11+.
 
 This is an unofficial project, not affiliated with the author of SUCCESSOR. SUCCESSOR itself is not included:
