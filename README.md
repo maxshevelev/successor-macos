@@ -7,6 +7,9 @@ This is an unofficial project, not affiliated with the author of SUCCESSOR. SUCC
 on first launch the app downloads it from its developer's website or takes a copy you already have.
 `SUCCESSOR.exe` is never modified and keeps updating itself.
 
+<img width="1190" height="810" alt="image" src="https://github.com/user-attachments/assets/7a716ca5-67e0-410f-9d2d-1e363a991913" />
+
+
 ## How it works
 
 - SUCCESSOR runs under Wine (the [Gcenx](https://github.com/Gcenx/macOS_Wine_builds) build, Wine Devel 11.21).
