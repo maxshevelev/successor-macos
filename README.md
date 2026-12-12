@@ -52,7 +52,7 @@ The LLVM paths can be overridden with the `LLVM_BIN` and `LLD_LINK` environment 
 ### Signed release
 
 `./launcher/release.sh` builds the app, signs it with a Developer ID, has Apple notarize it and makes
-`launcher/dist/SUCCESSOR-<version>.zip`. Once before that:
+`launcher/dist/SUCCESSOR-<version>.dmg`. Once before that:
 
 1. Create a "Developer ID Application" certificate: Xcode → Settings → Accounts → Manage Certificates → +.
 2. Store the notarization login in the keychain (it asks for an app-specific password from account.apple.com):

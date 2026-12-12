@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds dist/SUCCESSOR-<version>.zip: signed with a Developer ID and notarized by Apple. Preparation: see README.
+# Builds dist/SUCCESSOR-<version>.dmg: signed with a Developer ID and notarized by Apple. Preparation: see README.
 #   SIGN_IDENTITY   certificate, needed only if there are several "Developer ID Application" ones
 #   NOTARY_PROFILE  keychain profile made by `notarytool store-credentials` (default: successor-notary)
 set -e
@@ -19,22 +19,34 @@ if pgrep -f "$HERE/$APP/" >/dev/null; then echo "quit SUCCESSOR first"; exit 1; 
 
 ./build.sh
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
-ZIP="dist/SUCCESSOR-$VERSION.zip"
+DMG="dist/SUCCESSOR-$VERSION.dmg"
 
-ditto -c -k --keepParent "$APP" build/notarize.zip
-RESULT=$(xcrun notarytool submit build/notarize.zip --keychain-profile "$PROFILE" --wait --output-format json)
-ID=$(print -r -- "$RESULT" | plutil -extract id raw -)
-STATUS=$(print -r -- "$RESULT" | plutil -extract status raw -)
-if [ "$STATUS" != Accepted ]; then
-  echo "notarization: $STATUS"
-  xcrun notarytool log "$ID" --keychain-profile "$PROFILE"
+notarize() {   # <file to send>
+  local result id state
+  result=$(xcrun notarytool submit "$1" --keychain-profile "$PROFILE" --wait --output-format json)
+  id=$(print -r -- "$result" | plutil -extract id raw -)
+  state=$(print -r -- "$result" | plutil -extract status raw -)
+  [ "$state" = Accepted ] && return
+  echo "notarization of $1: $state"
+  xcrun notarytool log "$id" --keychain-profile "$PROFILE"
   exit 1
-fi
+}
 
-xcrun stapler staple "$APP"
-xcrun stapler validate "$APP"
+# The app gets its own ticket, so that it also opens offline after it was copied out of the disk image.
+ditto -c -k --keepParent "$APP" build/notarize.zip
+notarize build/notarize.zip
+xcrun stapler staple -q "$APP"
 spctl --assess --type execute -v "$APP"
-rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"   # again, now with the ticket
-echo "built $HERE/$ZIP"
-shasum -a 256 "$ZIP"
+
+# disk image: the app and a link to Applications to drag it to
+rm -rf build/dmg "$DMG"
+mkdir -p build/dmg
+ditto "$APP" build/dmg/SUCCESSOR.app
+ln -s /Applications build/dmg/Applications
+hdiutil create -quiet -volname SUCCESSOR -srcfolder build/dmg -fs HFS+ -format UDZO "$DMG"
+codesign --timestamp -s "$SIGN_IDENTITY" "$DMG"
+notarize "$DMG"
+xcrun stapler staple -q "$DMG"
+spctl --assess --type open --context context:primary-signature -v "$DMG"
+echo "built $HERE/$DMG"
+shasum -a 256 "$DMG"
