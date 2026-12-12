@@ -4,7 +4,7 @@ Runs the original Windows `SUCCESSOR.exe` (SUCCESSOR programmer, USB `2A2D:2019`
 on both Apple Silicon and Intel, macOS 11+.
 
 This is an unofficial project, not affiliated with the author of SUCCESSOR. SUCCESSOR itself is not included:
-you need the original: the distribution archive (`SUCCESSOR.rar`), the folder unpacked from it, or an installed copy.
+on first launch the app downloads it from its developer's website or takes a copy you already have.
 `SUCCESSOR.exe` is never modified and keeps updating itself.
 
 ## How it works
@@ -62,8 +62,9 @@ A signed app keeps its own icon in Finder, because changing it would break the s
 
 ## First run
 
-1. The launcher asks for the original SUCCESSOR: the distribution archive (`.rar`, also `.zip`/`.7z`), the folder
-   unpacked from it, or an existing installation (`SUCCESSOR.exe` may be up to two folders deeper).
+1. The launcher offers to download the original SUCCESSOR from its developer's website (`www.vssh.store`, about 9 MB).
+   You can also choose a copy you already have: the distribution archive (`.rar`, also `.zip`/`.7z`), the folder unpacked
+   from it, or an existing installation (`SUCCESSOR.exe` may be up to two folders deeper).
    It is unpacked or copied to `~/Library/Application Support/SUCCESSOR Launcher/SUCCESSOR/`; the original is left untouched.
    From then on SUCCESSOR runs and updates itself in that copy.
 2. On Apple Silicon it offers to install Rosetta 2 if it is missing.

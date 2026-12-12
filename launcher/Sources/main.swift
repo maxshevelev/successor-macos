@@ -174,9 +174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func start() {
         guard ensureRosetta() else { NSApp.terminate(nil); return }
-        guard ensureAppFolder() else { NSApp.terminate(nil); return }
-        loadIcons()
-        ensureWine { self.prepareAndRun() }
+        ensureAppFolder {
+            self.loadIcons()
+            self.ensureWine { self.prepareAndRun() }
+        }
     }
 
     private func prepareAndRun() {
@@ -279,39 +280,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
     }
 
-    /// Makes sure Application Support holds a SUCCESSOR folder. On first run it asks for the SUCCESSOR
-    /// distribution (archive or unpacked folder) or an existing installation and copies it (the original stays untouched; SUCCESSOR updates
-    /// itself in the copy).
-    private func ensureAppFolder() -> Bool {
-        if Paths.fm.fileExists(atPath: Paths.exe.path) { return true }
-        let panel = NSOpenPanel()
-        panel.title = "SUCCESSOR: first launch"
-        panel.message = "Choose the original SUCCESSOR: the downloaded archive (.rar), the folder unpacked from it, or an existing installation. It will be copied into the app's working folder; the original stays untouched."
-        panel.prompt = "Choose"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = SuccessorFolder.archiveExtensions.compactMap { UTType(filenameExtension: $0) }
-        panel.allowsMultipleSelection = false
-        let desktop = Paths.fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/SUCCESSOR")
-        if Paths.fm.fileExists(atPath: desktop.path) { panel.directoryURL = desktop }
-        while true {
-            NSApp.activate(ignoringOtherApps: true)
-            guard panel.runModal() == .OK, let chosen = panel.url else { return false }
-            do {
-                try SuccessorFolder.importAny(from: chosen, to: Paths.appDir)
-                return true
-            } catch {
-                warn("Could not import SUCCESSOR", error.localizedDescription)
-            }
+    /// Makes sure Application Support holds a SUCCESSOR folder. On first run SUCCESSOR is downloaded from its developer's
+    /// website, or the user chooses a copy (archive, unpacked folder or existing installation). That one stays untouched:
+    /// SUCCESSOR runs and updates itself in the working folder.
+    private func ensureAppFolder(error: String? = nil, then next: @escaping () -> Void) {
+        if Paths.fm.fileExists(atPath: Paths.exe.path) { next(); return }
+        // All explanations are here: macOS 27 doesn't wrap the message of an open panel but widens the panel.
+        let a = NSAlert()
+        a.alertStyle = error == nil ? .informational : .warning
+        a.messageText = error == nil ? "SUCCESSOR is not installed yet" : "SUCCESSOR could not be installed"
+        a.informativeText = (error.map { $0 + "\n\n" } ?? "")
+            + "Download it from the developer's website, \(SuccessorDownload.url.host ?? "") (about 9 MB), or choose a copy you already have: the archive (.rar), the folder unpacked from it, or an existing installation. Your copy stays untouched."
+        a.addButton(withTitle: "Download")
+        a.addButton(withTitle: "Choose…")
+        a.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        switch a.runModal() {
+        case .alertFirstButtonReturn:
+            downloadSuccessor(then: next)
+        case .alertSecondButtonReturn:
+            let panel = NSOpenPanel()
+            panel.message = "Choose the SUCCESSOR archive or folder"
+            panel.prompt = "Choose"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = true
+            panel.allowedContentTypes = SuccessorFolder.archiveExtensions.compactMap { UTType(filenameExtension: $0) }
+            panel.allowsMultipleSelection = false
+            let desktop = Paths.fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/SUCCESSOR")
+            if Paths.fm.fileExists(atPath: desktop.path) { panel.directoryURL = desktop }
+            if panel.runModal() == .OK, let chosen = panel.url { importSuccessor(from: chosen, then: next) }
+            else { ensureAppFolder(error: error, then: next) }
+        default:
+            NSApp.terminate(nil)
         }
     }
 
-    private func warn(_ title: String, _ text: String) {
-        let a = NSAlert()
-        a.alertStyle = .warning
-        a.messageText = title
-        a.informativeText = text
-        a.runModal()
+    private func downloadSuccessor(then next: @escaping () -> Void) {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        let download = SuccessorDownload(onProgress: { [weak self] received, total in
+            let of = total > 0 ? " of " + f.string(fromByteCount: total) : ""
+            self?.progress?.update(text: "Downloading SUCCESSOR\n" + f.string(fromByteCount: received) + of,
+                                   fraction: total > 0 ? Double(received) / Double(total) : nil)
+        }, onEnd: { result in
+            self.hideProgress()
+            switch result {
+            case .success(let file): self.importSuccessor(from: file, deleteAfterwards: true, then: next)
+            case .failure(URLError.cancelled): self.ensureAppFolder(then: next)
+            case .failure(let e): self.ensureAppFolder(error: e.localizedDescription, then: next)
+            }
+        })
+        showProgress("Connecting…", onCancel: { download.cancel() })
+        download.start()
+    }
+
+    private func importSuccessor(from source: URL, deleteAfterwards: Bool = false, then next: @escaping () -> Void) {
+        showProgress("Installing SUCCESSOR…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try SuccessorFolder.importAny(from: source, to: Paths.appDir) }
+            if deleteAfterwards { try? Paths.fm.removeItem(at: source) }
+            DispatchQueue.main.async {
+                self.hideProgress()
+                switch result {
+                case .success: next()
+                case .failure(let e): self.ensureAppFolder(error: e.localizedDescription, then: next)
+                }
+            }
+        }
     }
 
     /// App and menu-bar icons come from SUCCESSOR.exe itself; the SF Symbol stays if that fails.
