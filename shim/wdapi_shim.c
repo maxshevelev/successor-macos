@@ -413,16 +413,28 @@ static struct device *build_device(DWORD dev_id, const BYTE *dd, DWORD dd_len, c
 enum { MSG_ATTACH = 1, MSG_DETACH = 2, MSG_XFER_REQ = 3, MSG_XFER_RESP = 4 };
 
 #define MAX_PENDING 64
+
+/* Slot states. The caller's timeout (WAITING -> ABANDONED) and the helper thread's delivery
+ * (WAITING -> FILLING) compete through compare-and-swap, so exactly one of them wins. */
+enum
+{
+    SLOT_FREE = 0,
+    SLOT_RESERVED,    /* the caller is filling in the request */
+    SLOT_WAITING,     /* request sent, no answer yet */
+    SLOT_FILLING,     /* the helper thread is writing the answer into the caller's buffer */
+    SLOT_DONE,        /* answer complete, "done" is signalled; the caller frees the slot */
+    SLOT_ABANDONED    /* the caller timed out; the helper thread frees the slot */
+};
+
 struct pending
 {
-    volatile long used;
+    volatile long used;          /* SLOT_* */
     DWORD req_id;
     HANDLE done;
     BYTE *buf;
     DWORD buf_size;
     DWORD status;
     DWORD transferred;
-    volatile long abandoned;     /* caller gave up waiting; free the slot when the answer arrives */
 };
 
 static WDU_EVENT_TABLE events;
@@ -458,13 +470,21 @@ static int sock_write(SOCKET s, const void *buf, DWORD len)
     return 0;
 }
 
+/* After WDU_Uninit the application frees what its callbacks use, so none may start then (as with WinDriver).
+ * A callback counts itself in before it looks at "running"; WDU_Uninit clears "running" before it looks at the count. */
+static volatile long callbacks_active;
+static HANDLE helper_handle;
+
 struct event_job { int attach; struct device *dev; HANDLE prev; };
 
 static DWORD WINAPI event_thread(PVOID arg)
 {
     struct event_job *job = arg;
     if (job->prev) { WaitForSingleObject(job->prev, INFINITE); CloseHandle(job->prev); }
-    if (job->attach)
+    __sync_add_and_fetch(&callbacks_active, 1);
+    if (!__sync_add_and_fetch(&running, 0))
+        LOG1("device %u: driver closed, callback skipped", job->dev->dev_id);
+    else if (job->attach)
     {
         BOOL ok = 1;
         LOG2("calling attach callback for device %u (handle %p)", job->dev->dev_id, job->dev);
@@ -478,6 +498,7 @@ static DWORD WINAPI event_thread(PVOID arg)
         LOG0("detach callback returned");
         /* device objects are intentionally leaked: the app may still hold the pointer */
     }
+    __sync_sub_and_fetch(&callbacks_active, 1);
     mem_free(job);
     return 0;
 }
@@ -493,18 +514,19 @@ static void queue_event(int attach, struct device *dev)
     last_event_thread = h;
 }
 
+/* only called from the helper thread, so a slot in SLOT_FILLING here is one whose answer was cut short */
 static void fail_all_pending(void)
 {
     int i;
     for (i = 0; i < MAX_PENDING; i++)
-        if (pend[i].used == 2 && pend[i].abandoned) { pend[i].abandoned = 0; pend[i].used = 0; }
-        else if (pend[i].used == 2)
+        if (__sync_bool_compare_and_swap(&pend[i].used, SLOT_WAITING, SLOT_FILLING) || pend[i].used == SLOT_FILLING)
         {
             pend[i].status = WD_DEVICE_NOT_FOUND;
             pend[i].transferred = 0;
-            pend[i].used = 3;
+            pend[i].used = SLOT_DONE;
             SetEvent(pend[i].done);
         }
+        else if (pend[i].used == SLOT_ABANDONED) pend[i].used = SLOT_FREE;
 }
 
 static void drop_current(const char *why)
@@ -514,33 +536,49 @@ static void drop_current(const char *why)
     current = 0;
     d->gone = 1;
     LOG2("device %u gone (%s)", d->dev_id, why);
-    queue_event(0, d);
+    if (running) queue_event(0, d);
 }
 
-static void handle_response(SOCKET s, DWORD len)
+static int sock_skip(SOCKET s, DWORD len)
+{
+    BYTE scratch[256];
+    while (len)
+    {
+        DWORD n = len > sizeof(scratch) ? sizeof(scratch) : len;
+        if (sock_read(s, scratch, n)) return -1;
+        len -= n;
+    }
+    return 0;
+}
+
+/* returns -1 if the connection is no longer usable; fail_all_pending() then completes a half-filled slot */
+static int handle_response(SOCKET s, DWORD len)
 {
     DWORD hdr[3], i, data_len, take;
-    BYTE scratch[256];
 
-    if (len < 12 || sock_read(s, hdr, 12)) return;
+    if (len < 12 || sock_read(s, hdr, 12)) return -1;
     data_len = len - 12;
     for (i = 0; i < MAX_PENDING; i++)
-        if (pend[i].used == 2 && pend[i].req_id == hdr[0]) break;
+        if ((pend[i].used == SLOT_WAITING || pend[i].used == SLOT_ABANDONED) && pend[i].req_id == hdr[0]) break;
     if (i == MAX_PENDING)
     {
         LOG1("response for unknown request %u, discarding", hdr[0]);
-        while (data_len) { take = data_len > sizeof(scratch) ? sizeof(scratch) : data_len; if (sock_read(s, scratch, take)) return; data_len -= take; }
-        return;
+        return sock_skip(s, data_len);
+    }
+    /* claim the slot before touching the caller's buffer: from here on the caller waits for us */
+    if (!__sync_bool_compare_and_swap(&pend[i].used, SLOT_WAITING, SLOT_FILLING))
+    {
+        pend[i].used = SLOT_FREE;   /* abandoned: the buffer is the application's again */
+        return sock_skip(s, data_len);
     }
     take = data_len < pend[i].buf_size ? data_len : pend[i].buf_size;
-    if (take && sock_read(s, pend[i].buf, take)) return;
-    data_len -= take;
-    while (data_len) { DWORD t = data_len > sizeof(scratch) ? sizeof(scratch) : data_len; if (sock_read(s, scratch, t)) return; data_len -= t; }
-    if (pend[i].abandoned) { pend[i].abandoned = 0; pend[i].used = 0; return; }
+    if (take && sock_read(s, pend[i].buf, take)) return -1;
+    if (sock_skip(s, data_len - take)) return -1;
     pend[i].status = hdr[1];
     pend[i].transferred = hdr[2] < take || !take ? hdr[2] : take;
-    pend[i].used = 3;
+    pend[i].used = SLOT_DONE;
     SetEvent(pend[i].done);
+    return 0;
 }
 
 static DWORD WINAPI helper_thread(PVOID arg)
@@ -589,7 +627,7 @@ static DWORD WINAPI helper_thread(PVOID arg)
                 if (!current->cfg.dwNumInterfaces || !current->info.pActiveInterface[0] ||
                     !current->info.pActiveInterface[0]->pActiveAltSetting)
                 {
-                    LOG1("device %u has no usable interface (config descriptor %u bytes), not attaching", cd_len);
+                    LOG2("device %u has no usable interface (config descriptor %u bytes), not attaching", id, cd_len);
                     current = 0;
                 }
                 else queue_event(1, current);
@@ -600,15 +638,16 @@ static DWORD WINAPI helper_thread(PVOID arg)
                 if (hdr[1] != 4 || sock_read(s, &id, 4)) break;
                 if (current && current->dev_id == id) { fail_all_pending(); drop_current("unplugged"); }
             }
-            else if (hdr[0] == MSG_XFER_RESP) handle_response(s, hdr[1]);
+            else if (hdr[0] == MSG_XFER_RESP) { if (handle_response(s, hdr[1])) break; }
             else { LOG2("unexpected message %u len %u", hdr[0], hdr[1]); break; }
         }
 
-        LOG0("connection to USB helper lost");
+        if (running) LOG0("connection to USB helper lost");
+        else LOG0("connection to USB helper closed");
         sock = INVALID_SOCKET;
         closesocket(s);
         fail_all_pending();
-        drop_current("helper connection lost");
+        drop_current(running ? "helper connection lost" : "driver closed");
         if (running) Sleep(500);
     }
     return 0;
@@ -641,8 +680,10 @@ DWORD WINAPI WDU_Init(PVOID *phDriver, WDU_MATCH_TABLE *pMatchTables, DWORD dwNu
         if (!pend[k].done) pend[k].done = CreateEventA(0, 0, 0, 0);
     if (!running)
     {
+        /* opened again after WDU_Uninit: the previous thread notices that it has to stop within a second */
+        if (helper_handle) { WaitForSingleObject(helper_handle, INFINITE); CloseHandle(helper_handle); }
         running = 1;
-        CloseHandle(CreateThread(0, 0, helper_thread, 0, 0, 0));
+        helper_handle = CreateThread(0, 0, helper_thread, 0, 0, 0);
     }
     if (phDriver) *phDriver = &driver_cookie;
     LOG0("WDU_Init -> success");
@@ -665,7 +706,7 @@ DWORD WINAPI WDU_Transfer(PVOID hDevice, DWORD dwPipeNum, DWORD fRead, DWORD dwO
     if (d->gone || s == INVALID_SOCKET) return WD_DEVICE_NOT_FOUND;
 
     for (i = 0; i < MAX_PENDING; i++)
-        if (__sync_bool_compare_and_swap(&pend[i].used, 0, 1)) { p = &pend[i]; break; }
+        if (__sync_bool_compare_and_swap(&pend[i].used, SLOT_FREE, SLOT_RESERVED)) { p = &pend[i]; break; }
     if (!p) { LOG0("WDU_Transfer: too many concurrent transfers"); return WD_INSUFFICIENT_RESOURCES; }
 
     p->req_id = (DWORD)__sync_add_and_fetch(&next_req_id, 1);
@@ -674,7 +715,7 @@ DWORD WINAPI WDU_Transfer(PVOID hDevice, DWORD dwPipeNum, DWORD fRead, DWORD dwO
     p->status = WD_SYSTEM_INTERNAL_ERROR;
     p->transferred = 0;
     WaitForSingleObject(p->done, 0);   /* clear a stale signal */
-    p->used = 2;
+    p->used = SLOT_WAITING;
 
     msg_len = 8 + 36 + (fRead ? 0 : dwBufferSize);
     msg = mem_alloc(msg_len);
@@ -692,7 +733,11 @@ DWORD WINAPI WDU_Transfer(PVOID hDevice, DWORD dwPipeNum, DWORD fRead, DWORD dwO
     if (!fRead && dwBufferSize) mem_cpy(msg + 44, pBuffer, dwBufferSize);
 
     WaitForSingleObject(send_lock, INFINITE);
-    if (sock_write(s, msg, msg_len)) { p->status = WD_DEVICE_NOT_FOUND; p->used = 3; SetEvent(p->done); }
+    if (sock_write(s, msg, msg_len) && __sync_bool_compare_and_swap(&p->used, SLOT_WAITING, SLOT_DONE))
+    {
+        p->status = WD_DEVICE_NOT_FOUND;
+        SetEvent(p->done);
+    }
     ReleaseMutex(send_lock);
     mem_free(msg);
 
@@ -700,10 +745,14 @@ DWORD WINAPI WDU_Transfer(PVOID hDevice, DWORD dwPipeNum, DWORD fRead, DWORD dwO
     wait_ms = dwTimeout ? dwTimeout + 5000 : INFINITE;
     if (WaitForSingleObject(p->done, wait_ms) != WAIT_OBJECT_0)
     {
-        LOG2("WDU_Transfer #%u pipe %x: no answer from helper", p->req_id, dwPipeNum);
-        p->buf = 0; p->buf_size = 0;
-        p->abandoned = 1;   /* the reader frees the slot if the answer still arrives */
-        return WD_TIME_OUT_EXPIRED;
+        DWORD req_id = p->req_id;   /* once abandoned, the slot may be reused at any moment */
+        if (__sync_bool_compare_and_swap(&p->used, SLOT_WAITING, SLOT_ABANDONED))
+        {
+            LOG2("WDU_Transfer #%u pipe %x: no answer from helper", req_id, dwPipeNum);
+            return WD_TIME_OUT_EXPIRED;
+        }
+        /* the answer is being delivered right now: let it finish, pBuffer is in use until then */
+        WaitForSingleObject(p->done, INFINITE);
     }
     status = p->status;
     if (pdwBytesTransferred) *pdwBytesTransferred = p->transferred;
@@ -714,20 +763,30 @@ DWORD WINAPI WDU_Transfer(PVOID hDevice, DWORD dwPipeNum, DWORD fRead, DWORD dwO
         LOG6("WDU_Transfer #%u pipe %x %s size %u -> status %x, %u bytes", p->req_id, dwPipeNum,
              fRead ? "IN " : "OUT", dwBufferSize, status, p->transferred);
     }
-    p->used = 0;
+    p->used = SLOT_FREE;
     return status;
 }
 
 void WINAPI WDU_Uninit(PVOID hDriver)
 {
+    int i;
     LOG1("WDU_Uninit: %p", hDriver);
-    running = 0;
+    __sync_lock_test_and_set(&running, 0);
+    __sync_synchronize();
     if (sock != INVALID_SOCKET) shutdown(sock, 2);
+    /* let a callback that is already running finish; not forever, as it may be waiting for this very thread */
+    for (i = 0; i < 200 && __sync_add_and_fetch(&callbacks_active, 0); i++) Sleep(10);
+    if (i == 200) LOG0("WDU_Uninit: a callback is still running");
+    LOG0("WDU_Uninit done");
 }
 
 /* ---------------------------------------------------------------- native file dialogs */
 
 #include "filedialogs.c"
+#include "hidewindow.c"
+#include "richedit.c"
+#include "mackeys.c"
+#include "dockicon.c"
 
 /* ---------------------------------------------------------------- entry */
 
@@ -737,7 +796,11 @@ BOOL WINAPI DllMain(HANDLE inst, DWORD reason, PVOID reserved)
     {
         open_log();
         LOG1("---- wdapi shim loaded (stage %u) ----", 3);
+        round_dock_icon();     /* first: before anything loads the Mac driver */
         redirect_file_dialogs();
+        keep_update_window_hidden();
+        fix_richedit();
+        catch_mac_keys();
     }
     return 1;
 }

@@ -7,6 +7,7 @@ import AppKit
 import Darwin
 
 struct DialogRequest {
+    var hide = false   // not a dialog: hide the SUCCESSOR application (Cmd+H)
     var save = false
     var pickFolders = false
     var title = ""
@@ -18,6 +19,7 @@ struct DialogRequest {
 
     init?(json: Data) {
         guard let o = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any] else { return nil }
+        hide = (o["kind"] as? String) == "hide"
         save = (o["kind"] as? String) == "save"
         pickFolders = o["pickFolders"] as? Bool ?? false
         title = o["title"] as? String ?? ""
@@ -92,8 +94,12 @@ final class FilterController: NSObject, NSOpenSavePanelDelegate {
 final class DialogServer {
     static let port: UInt16 = 47020
     private let activateSuccessor: () -> Void
+    private let hideSuccessor: () -> Void
 
-    init(activateSuccessor: @escaping () -> Void) { self.activateSuccessor = activateSuccessor }
+    init(activateSuccessor: @escaping () -> Void, hideSuccessor: @escaping () -> Void) {
+        self.activateSuccessor = activateSuccessor
+        self.hideSuccessor = hideSuccessor
+    }
 
     func start() {
         let t = Thread { [weak self] in self?.serve() }
@@ -140,6 +146,8 @@ final class DialogServer {
         guard let lenData = readAll(fd, 4) else { return }
         let len = Int(lenData.withUnsafeBytes { $0.load(as: UInt32.self) })
         guard len > 0, len < 1 << 20, let body = readAll(fd, len), let req = DialogRequest(json: body) else { return }
+
+        if req.hide { DispatchQueue.main.async { self.hideSuccessor() }; return }
 
         var result: (path: String?, filter: Int) = (nil, 0)
         DispatchQueue.main.sync { result = self.present(req) }

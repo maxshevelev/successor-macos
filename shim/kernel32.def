@@ -22,3 +22,5 @@ GetProcAddress@8
 VirtualProtect@16
 WideCharToMultiByte@32
 LoadLibraryA@4
+GetCurrentProcessId@0
+ReadFile@20

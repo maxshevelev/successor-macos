@@ -8,8 +8,11 @@ ROOT="${HERE:h:h}"
 L=${LLVM_BIN:-/opt/homebrew/opt/llvm@22/bin}
 LLD=${LLD_LINK:-/opt/homebrew/opt/lld@22/bin/lld-link}
 INC=include
+# SHA-256 of the uncompressed tar: GitLab generates the archive on request, so the gzip bytes may change
+INC_TAR_SHA256=7db893967b85b255254bd0e60b83f4874ec1e149f3a239568ec32f1523ac3d42
 if [ ! -d $INC ]; then
   curl -fsSL -o inc.tgz 'https://gitlab.winehq.org/wine/wine/-/archive/wine-11.21/wine-wine-11.21.tar.gz?path=include'
+  [ "$(gunzip -c inc.tgz | shasum -a 256 | cut -d' ' -f1)" = "$INC_TAR_SHA256" ] || { echo "Wine headers checksum mismatch"; exit 1; }
   tar xzf inc.tgz && mv wine-wine-11.21-include/include . && rm -rf wine-wine-11.21-include inc.tgz
 fi
 $L/llvm-dlltool -m i386:x86-64 -d ntdll.def -l libntdll.a

@@ -1,29 +1,31 @@
-// SUCCESSOR Launcher: runs the unmodified SUCCESSOR.exe under the bundled (patched) Wine,
+// SUCCESSOR Launcher: runs the unmodified SUCCESSOR.exe under Wine (downloaded on first launch),
 // with the libusb-backed wdapi1400_32.dll shim and the successor-usbd USB helper.
 // Lives in the menu bar; quits when SUCCESSOR exits.
 
 import AppKit
 import CoreGraphics
+import UniformTypeIdentifiers
 
 // MARK: - Paths
 
 enum Paths {
     static let fm = FileManager.default
     static let resources = Bundle.main.resourceURL!
-    static let wineRoot = resources.appendingPathComponent("wine")
+    static let wineRoot = support.appendingPathComponent("wine-" + WineRuntime.version)
     static let wine = wineRoot.appendingPathComponent("bin/wine")
     static let wineserver = wineRoot.appendingPathComponent("bin/wineserver")
     static let patchedWow64cpu = resources.appendingPathComponent("payload/wow64cpu.dll")
     static let shimDLL = resources.appendingPathComponent("payload/wdapi1400_32.dll")
     static let helper = Bundle.main.url(forAuxiliaryExecutable: "successor-usbd")!
 
+    // The data and log folders keep the old "SUCCESSOR Launcher" name so existing installs keep working.
     static let support = fm.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/SUCCESSOR Launcher")
     static let appDir = support.appendingPathComponent("SUCCESSOR")
     static let prefix = support.appendingPathComponent("prefix")
     static let logs = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/SUCCESSOR Launcher")
 
-    static var exe: URL { appDir.appendingPathComponent("SUCCESSOR.exe") }
+    static var exe: URL { appDir.appendingPathComponent(SuccessorFolder.exeName) }
     static var prefixWow64cpu: URL { prefix.appendingPathComponent("drive_c/windows/system32/wow64cpu.dll") }
 }
 
@@ -93,7 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var helper: Process?
     private var dialogs: DialogServer?
     private var wineProc: Process?
-    private var progressWindow: NSWindow?
+    private var progress: ProgressWindow?
+    private var wineInstaller: WineInstaller?
     private var quitting = false
     private var icons: SuccessorIcons.Set?
 
@@ -104,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ note: Notification) {
         helper?.terminate()
+        wineInstaller?.cancel()
     }
 
     // MARK: menu bar
@@ -162,7 +166,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard ensureRosetta() else { NSApp.terminate(nil); return }
         guard ensureAppFolder() else { NSApp.terminate(nil); return }
         loadIcons()
+        ensureWine { self.prepareAndRun() }
+    }
 
+    private func prepareAndRun() {
         let firstRun = !Paths.fm.fileExists(atPath: Paths.prefix.appendingPathComponent("system.reg").path)
         if firstRun { showProgress("First launch: preparing the Windows environment.\nThis takes about a minute.") }
 
@@ -175,9 +182,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 self.startHelper()
-                self.dialogs = DialogServer { [weak self] in self?.activateSuccessorWindow() }
+                self.dialogs = DialogServer(activateSuccessor: { [weak self] in self?.activateSuccessorWindow() },
+                                            hideSuccessor: { [weak self] in self?.hideSuccessorApp() })
                 self.dialogs?.start()
                 self.startSuccessor()
+            }
+        }
+    }
+
+    /// Wine is downloaded once, after asking: it is where nearly all the disk space goes.
+    private func ensureWine(error: String? = nil, then next: @escaping () -> Void) {
+        if WineInstaller.isInstalled(at: Paths.wineRoot) { next(); return }
+        let a = NSAlert()
+        a.alertStyle = error == nil ? .informational : .warning
+        a.icon = wineDialogIcon
+        a.messageText = error == nil ? "SUCCESSOR needs Wine" : "Wine could not be installed"
+        a.informativeText = (error.map { $0 + "\n\n" } ?? "")
+            + "SUCCESSOR is a Windows program; Wine \(WineRuntime.version) runs it on macOS. It is a one-time download of about 226 MB and takes about 600 MB on disk.\n\nWithout an internet connection, download \(WineRuntime.archiveName) on another computer and choose that file."
+        a.addButton(withTitle: error == nil ? "Download" : "Try Again")
+        a.addButton(withTitle: "Choose File…")
+        a.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        switch a.runModal() {
+        case .alertFirstButtonReturn:
+            installWine(from: nil, then: next)
+        case .alertSecondButtonReturn:
+            let panel = NSOpenPanel()
+            panel.message = "Choose \(WineRuntime.archiveName)"
+            panel.allowedContentTypes = [UTType(filenameExtension: "xz")].compactMap { $0 }
+            if panel.runModal() == .OK, let file = panel.url { installWine(from: file, then: next) }
+            else { ensureWine(error: error, then: next) }
+        default:
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func installWine(from file: URL?, then next: @escaping () -> Void) {
+        let installer = WineInstaller(target: Paths.wineRoot) { stage in
+            DispatchQueue.main.async { [weak self] in
+                switch stage {
+                case .downloading(let received, let total):
+                    let f = ByteCountFormatter()
+                    f.countStyle = .file
+                    let of = total > 0 ? " of " + f.string(fromByteCount: total) : ""
+                    self?.progress?.update(text: "Downloading Wine \(WineRuntime.version)\n" + f.string(fromByteCount: received) + of,
+                                           fraction: total > 0 ? Double(received) / Double(total) : nil)
+                case .verifying: self?.progress?.update(text: "Checking the Wine archive…", fraction: nil)
+                case .unpacking(let fraction): self?.progress?.update(text: "Unpacking Wine…", fraction: fraction)
+                }
+            }
+        }
+        wineInstaller = installer
+        showProgress("Connecting…", icon: wineDialogIcon, onCancel: { installer.cancel() })
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try installer.install(local: file) }
+            DispatchQueue.main.async {
+                self.wineInstaller = nil
+                self.hideProgress()
+                switch result {
+                case .success: next()
+                case .failure(WineInstaller.Failure.cancelled): self.ensureWine(then: next)
+                case .failure(let e): self.ensureWine(error: e.localizedDescription, then: next)
+                }
             }
         }
     }
@@ -203,40 +269,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
     }
 
-    /// Makes sure Application Support holds a SUCCESSOR folder. On first run it asks where SUCCESSOR is
-    /// installed and copies that folder (the original stays untouched; SUCCESSOR updates itself in the copy).
+    /// Makes sure Application Support holds a SUCCESSOR folder. On first run it asks for the SUCCESSOR
+    /// distribution (archive or unpacked folder) or an existing installation and copies it (the original stays untouched; SUCCESSOR updates
+    /// itself in the copy).
     private func ensureAppFolder() -> Bool {
         if Paths.fm.fileExists(atPath: Paths.exe.path) { return true }
-        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.title = "SUCCESSOR Launcher: first launch"
-        panel.message = "Choose the folder where SUCCESSOR is installed (the one with SUCCESSOR.exe). A working copy is kept in Application Support; the original stays untouched."
+        panel.title = "SUCCESSOR: first launch"
+        panel.message = "Choose the original SUCCESSOR: the downloaded archive (.rar), the folder unpacked from it, or an existing installation. It will be copied into the app's working folder; the original stays untouched."
         panel.prompt = "Choose"
         panel.canChooseDirectories = true
-        panel.canChooseFiles = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = SuccessorFolder.archiveExtensions.compactMap { UTType(filenameExtension: $0) }
         panel.allowsMultipleSelection = false
         let desktop = Paths.fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/SUCCESSOR")
         if Paths.fm.fileExists(atPath: desktop.path) { panel.directoryURL = desktop }
         while true {
-            guard panel.runModal() == .OK, let src = panel.url else { return false }
-            guard Paths.fm.fileExists(atPath: src.appendingPathComponent("SUCCESSOR.exe").path) else {
-                let a = NSAlert()
-                a.messageText = "This folder has no SUCCESSOR.exe"
-                a.informativeText = "Choose the SUCCESSOR folder copied from a Windows installation (it contains SUCCESSOR.exe and wdapi1400_32.dll)."
-                a.runModal()
-                continue
-            }
+            NSApp.activate(ignoringOtherApps: true)
+            guard panel.runModal() == .OK, let chosen = panel.url else { return false }
             do {
-                try Paths.fm.createDirectory(at: Paths.support, withIntermediateDirectories: true)
-                if Paths.fm.fileExists(atPath: Paths.appDir.path) { try Paths.fm.removeItem(at: Paths.appDir) }
-                try Paths.fm.copyItem(at: src, to: Paths.appDir)
-                UserDefaults.standard.set(src.path, forKey: "SourceFolder")
+                try SuccessorFolder.importAny(from: chosen, to: Paths.appDir)
                 return true
             } catch {
-                fail("Could not copy the folder: \(error.localizedDescription)")
-                return false
+                warn("Could not import SUCCESSOR", error.localizedDescription)
             }
         }
+    }
+
+    private func warn(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = title
+        a.informativeText = text
+        a.runModal()
     }
 
     /// App and menu-bar icons come from SUCCESSOR.exe itself; the SF Symbol stays if that fails.
@@ -245,11 +310,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         icons = set
         NSApp.applicationIconImage = set.app
         setConnected(false)
-        // give the bundle the same icon in Finder (once; fails harmlessly if the app is read-only)
-        let key = "BundleIconSet:" + Bundle.main.bundlePath
-        if !UserDefaults.standard.bool(forKey: key),
-           NSWorkspace.shared.setIcon(set.app, forFile: Bundle.main.bundlePath, options: []) {
-            UserDefaults.standard.set(true, forKey: key)
+        // Give the bundle the same icon in Finder (fails harmlessly if the app is read-only). Look at the bundle
+        // itself, not at a saved flag: replacing the app with a new version loses the icon.
+        let bundle = Bundle.main.bundlePath
+        if !Paths.fm.fileExists(atPath: bundle + "/Icon\r") {
+            NSWorkspace.shared.setIcon(set.app, forFile: bundle, options: [])
         }
     }
 
@@ -271,10 +336,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try install(Paths.patchedWow64cpu, over: Paths.prefixWow64cpu, backupSuffix: ".orig")
             // SUCCESSOR's updater only replaces the exe and .txt files, but re-check anyway.
             try install(Paths.shimDLL, over: Paths.appDir.appendingPathComponent("wdapi1400_32.dll"), backupSuffix: ".jungo")
+            try installFont(log: log)
+            setUpRetina(log: log)
+            if let icon = icons?.dockIcon {   // without it the Dock shows the square original
+                let dst = Paths.appDir.appendingPathComponent("dock-icon.ico")
+                if (try? Data(contentsOf: dst)) != icon { try? icon.write(to: dst, options: .atomic) }
+            }
         } catch {
             return "Could not install components: \(error.localizedDescription)"
         }
         return nil
+    }
+
+    /// SUCCESSOR's interface uses Consolas, which Wine would replace with Arial. Both stand-ins have its metrics:
+    /// Successor Menlo, made here from the system's Menlo, and Successor Mono (see fonts/), used if that fails or if
+    /// chosen with `defaults write local.successor-launcher Font mono`. Wine ignores the replacement if a real Consolas
+    /// is installed.
+    private func installFont(log: URL) throws {
+        let fonts = Paths.prefix.appendingPathComponent("drive_c/windows/Fonts")
+        try Paths.fm.createDirectory(at: fonts, withIntermediateDirectories: true)
+        for name in ["SuccessorMono-Regular.ttf", "SuccessorMono-Bold.ttf"] {
+            let dst = fonts.appendingPathComponent(name)
+            if !sameContents(Paths.resources.appendingPathComponent("payload/" + name), dst) {
+                try? Paths.fm.removeItem(at: dst)
+                try Paths.fm.copyItem(at: Paths.resources.appendingPathComponent("payload/" + name), to: dst)
+            }
+        }
+        var family = "Successor Mono"
+        if UserDefaults.standard.string(forKey: "Font") != "mono",
+           let regular = MenloFont.make(bold: false), let bold = MenloFont.make(bold: true) {
+            for (data, isBold) in [(regular, false), (bold, true)] {
+                let dst = fonts.appendingPathComponent(MenloFont.fileName(bold: isBold))
+                if (try? Data(contentsOf: dst)) != data { try data.write(to: dst, options: .atomic) }
+            }
+            family = MenloFont.family
+        }
+        let registry = (try? Data(contentsOf: Paths.prefix.appendingPathComponent("user.reg"))) ?? Data()
+        if registry.range(of: Data("\"Consolas\"=\"\(family)\"".utf8)) == nil {
+            runAndWait(Paths.wine, ["reg", "add", "HKCU\\Software\\Wine\\Fonts\\Replacements", "/v", "Consolas",
+                                    "/d", family, "/f"], env: wineEnvironment(), log: log)
+            runAndWait(Paths.wineserver, ["-w"], env: wineEnvironment())
+        }
+    }
+
+    /// On a Retina display Wine normally draws at half the resolution and macOS enlarges the result. With Wine's Retina
+    /// mode and 192 DPI SUCCESSOR draws everything at full resolution (see shim/retina.c). Can be turned off with
+    /// `defaults write local.successor-launcher Retina -bool NO`.
+    private func setUpRetina(log: URL) {
+        let wanted = UserDefaults.standard.object(forKey: "Retina") as? Bool ?? true
+        let on = wanted && NSScreen.screens.contains { $0.backingScaleFactor >= 2 }
+        let registry = (try? String(contentsOf: Paths.prefix.appendingPathComponent("user.reg"), encoding: .utf8)) ?? ""
+        func value(_ section: String, _ name: String) -> String? {
+            var inside = false
+            for line in registry.split(separator: "\n") {
+                if line.hasPrefix("[") { inside = line.hasPrefix("[" + section + "]") }
+                else if inside, line.hasPrefix("\"\(name)\"=") { return String(line.dropFirst(name.count + 3)) }
+            }
+            return nil
+        }
+        let retina = value("Software\\\\Wine\\\\Mac Driver", "RetinaMode") ?? "\"n\""
+        let dpi = value("Control Panel\\\\Desktop", "LogPixels") ?? "dword:00000060"
+        if retina == (on ? "\"y\"" : "\"n\""), dpi == (on ? "dword:000000c0" : "dword:00000060") { return }
+        runAndWait(Paths.wine, ["reg", "add", "HKCU\\Software\\Wine\\Mac Driver", "/v", "RetinaMode", "/d", on ? "y" : "n", "/f"],
+                   env: wineEnvironment(), log: log)
+        runAndWait(Paths.wine, ["reg", "add", "HKCU\\Control Panel\\Desktop", "/v", "LogPixels", "/t", "REG_DWORD",
+                                "/d", on ? "192" : "96", "/f"], env: wineEnvironment(), log: log)
+        runAndWait(Paths.wineserver, ["-w"], env: wineEnvironment())   // Wine reads both when it starts
     }
 
     // MARK: processes
@@ -374,34 +501,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// Cmd+H in SUCCESSOR. The window title isn't needed here: the app is recognised by our own copy of Wine.
+    private func hideSuccessorApp() {
+        let wine = Paths.wineRoot.resolvingSymlinksInPath().path + "/"
+        for app in NSWorkspace.shared.runningApplications
+        where app.activationPolicy == .regular && (app.executableURL?.resolvingSymlinksInPath().path ?? "").hasPrefix(wine) {
+            app.hide()
+        }
+    }
+
     // MARK: UI bits
 
-    private func showProgress(_ text: String) {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 120),
-                         styleMask: [.titled], backing: .buffered, defer: false)
-        w.title = "SUCCESSOR"
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.frame = NSRect(x: 20, y: 50, width: 340, height: 50)
-        let spinner = NSProgressIndicator(frame: NSRect(x: 20, y: 20, width: 340, height: 20))
-        spinner.isIndeterminate = true
-        spinner.startAnimation(nil)
-        w.contentView?.addSubview(label)
-        w.contentView?.addSubview(spinner)
-        w.center()
+    private var appIcon: NSImage? { icons?.app ?? NSApp.applicationIconImage }
+    private var wineDialogIcon: NSImage? { appIcon.map(wineIcon(over:)) }
+
+    private func showProgress(_ text: String, icon: NSImage? = nil, onCancel: (() -> Void)? = nil) {
+        let p = ProgressWindow(icon: icon ?? appIcon, text: text, onCancel: onCancel)
+        p.window.center()
         NSApp.activate(ignoringOtherApps: true)
-        w.makeKeyAndOrderFront(nil)
-        progressWindow = w
+        p.window.makeKeyAndOrderFront(nil)
+        progress = p
     }
 
     private func hideProgress() {
-        progressWindow?.orderOut(nil)
-        progressWindow = nil
+        progress?.window.orderOut(nil)
+        progress = nil
     }
 
     private func fail(_ text: String) {
         let a = NSAlert()
         a.alertStyle = .critical
-        a.messageText = "SUCCESSOR Launcher"
+        a.messageText = "SUCCESSOR"
         a.informativeText = text
         NSApp.activate(ignoringOtherApps: true)
         a.runModal()

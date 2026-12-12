@@ -73,6 +73,37 @@ enum SuccessorIcons {
         let app: NSImage
         let statusOn: NSImage
         let statusOff: NSImage
+
+        /// The app icon as an .ico file, for the Dock icon of the Wine process (see shim/dockicon.c).
+        var dockIcon: Data? {
+            let sizes = [16, 32, 48, 64, 128, 256]
+            var dirs = Data([0, 0, 1, 0, UInt8(sizes.count), 0]), blobs = Data()
+            for px in sizes {
+                let picture = SuccessorIcons.bitmap(px) { s in
+                    app.draw(in: NSRect(x: 0, y: 0, width: s, height: s), from: .zero, operation: .copy, fraction: 1)
+                }
+                guard let png = picture.representation(using: .png, properties: [:]) else { return nil }
+                dirs.append(contentsOf: [UInt8(px & 0xff), UInt8(px & 0xff), 0, 0, 1, 0, 32, 0])   // 0 = 256
+                for n in [png.count, 6 + 16 * sizes.count + blobs.count] {
+                    withUnsafeBytes(of: UInt32(n).littleEndian) { dirs.append(contentsOf: $0) }
+                }
+                blobs.append(png)
+            }
+            return dirs + blobs
+        }
+    }
+
+    private static func bitmap(_ px: Int, _ draw: (CGFloat) -> Void) -> NSBitmapImageRep {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                   bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+        ctx.imageInterpolation = .high
+        NSGraphicsContext.current = ctx
+        draw(CGFloat(px))
+        NSGraphicsContext.restoreGraphicsState()
+        return rep
     }
 
     static func load(exe: URL) -> Set? {
@@ -85,19 +116,6 @@ enum SuccessorIcons {
             img.addRepresentation(rep)
             return img
         }
-        func bitmap(_ px: Int, _ draw: (CGFloat) -> Void) -> NSBitmapImageRep {
-            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
-                                       samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                       bytesPerRow: 0, bitsPerPixel: 0)!
-            NSGraphicsContext.saveGraphicsState()
-            let ctx = NSGraphicsContext(bitmapImageRep: rep)!
-            ctx.imageInterpolation = .high
-            NSGraphicsContext.current = ctx
-            draw(CGFloat(px))
-            NSGraphicsContext.restoreGraphicsState()
-            return rep
-        }
-
         // App icon: macOS grid (824/1024 body, ~22.4% corner radius), original artwork clipped inside.
         let app = NSImage(size: NSSize(width: 512, height: 512))
         for px in [32, 64, 128, 256, 512, 1024] {
